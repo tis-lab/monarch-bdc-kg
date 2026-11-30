@@ -8,12 +8,22 @@
 -- scripts/export_search.py) so restricted labels are blank while the KG link is kept.
 -- displayLabel is the label, else the CURIE: never null and never a spec file name.
 --
--- closure is the concept code, the KG nodes it is or maps to by exactMatch (its anchors,
--- varlib.concept_anchor), and every superclass of those (rdfs:subClassOf in the KG closure).
--- A concept is "under" each of these terms, the shape of the cohort builder's term_closure
--- (bdc-dp-middleware#24): one (ancestor, descendant) pair per entry. closureLabel is their
--- labels, from `search_nodes` like conceptLabel, as Monarch pairs *_closure with
--- *_closure_label.
+-- ancestors are the terms a concept is under, as {id, label}: the concept code, the KG nodes it
+-- is or maps to by exactMatch (its anchors, varlib.concept_anchor), and every term above
+-- those in the KG closure (rdfs:subClassOf, part of BFO:0000050, has phenotype affecting
+-- UPHENO:0000001; monarch-ingest builds the closure over just those three). They are what queries match against. Each one is
+-- an (ancestor, descendant) row of the cohort builder's term_closure (bdc-dp-middleware#24).
+--
+-- descendants are the other harmonized concepts under this one: concepts whose ancestors
+-- include this concept's code or one of its anchors. They are what responses return.
+--
+-- parents and children are the one-hop version of that, among harmonized concepts only: the
+-- nearest concepts above and below, with no other concept between. Two concepts under each
+-- other (sharing an anchor) are equivalents, not parent and child.
+--
+-- anchors are the KG nodes the concept is or maps to by exactMatch (varlib.concept_anchor).
+--
+-- Labels come from `search_nodes`, like conceptLabel; a term the KG doesn't label has none.
 --
 -- The concept key (prefix upper-cased) and the CURIE pattern must match search/src/concepts.rs.
 WITH classed AS (
@@ -75,22 +85,34 @@ anchored AS (
     UNION
     SELECT a.concept_key, cl.object_id
     FROM anchors a
-    JOIN main.closure cl ON cl.subject_id = a.node_id AND cl.predicate_id = 'rdfs:subClassOf'
+    JOIN main.closure cl ON cl.subject_id = a.node_id
 ),
-closure_ids AS (
+concept_ids AS (
     SELECT concept_key, min(code) AS id FROM classed GROUP BY concept_key
+),
+ancestor_ids AS (
+    SELECT concept_key, id FROM concept_ids
     UNION
     SELECT concept_key, ancestor FROM anchored
 ),
-closures AS (
-    SELECT
-        c.concept_key,
-        list(DISTINCT c.id ORDER BY c.id) AS ids,
-        coalesce(list(DISTINCT n.name ORDER BY n.name) FILTER (WHERE nullif(trim(n.name), '') IS NOT NULL), [])
-            AS labels
-    FROM closure_ids c
-    LEFT JOIN search_nodes n ON n.id = c.id
-    GROUP BY c.concept_key
+ancestor_terms AS (
+    SELECT a.concept_key, list({'id': a.id, 'label': nullif(trim(n.name), '')} ORDER BY a.id) AS terms
+    FROM ancestor_ids a
+    LEFT JOIN search_nodes n ON n.id = a.id
+    GROUP BY a.concept_key
+),
+-- the ids a concept is: its code and its anchors
+equivalents AS (
+    SELECT concept_key, id FROM concept_ids
+    UNION
+    SELECT concept_key, node_id FROM anchors
+),
+descendant_keys AS (
+    SELECT DISTINCT e.concept_key, d.concept_key AS descendant_key
+    FROM equivalents e
+    JOIN ancestor_ids d ON CASE WHEN position(':' IN d.id) > 0 THEN upper(split_part(d.id, ':', 1)) || substr(d.id, position(':' IN d.id)) ELSE d.id END = CASE WHEN position(':' IN e.id) > 0 THEN upper(split_part(e.id, ':', 1)) || substr(e.id, position(':' IN e.id)) ELSE e.id END
+    WHERE d.concept_key <> e.concept_key
+      AND d.concept_key IN (SELECT concept_key FROM sourced)
 ),
 kg AS (
     SELECT
@@ -103,6 +125,48 @@ kg AS (
     -- one node per key, so label, id and category always come from the same node: a labelled
     -- node first, then the lowest id
     QUALIFY row_number() OVER (PARTITION BY concept_key ORDER BY nullif(trim(name), '') IS NULL, id) = 1
+),
+descendant_terms AS (
+    SELECT dk.concept_key, list({'id': ci.id, 'label': l.name} ORDER BY ci.id) AS terms
+    FROM descendant_keys dk
+    JOIN concept_ids ci ON ci.concept_key = dk.descendant_key
+    LEFT JOIN kg l ON l.concept_key = dk.descendant_key
+    GROUP BY dk.concept_key
+),
+-- strictly under: sourced on both sides, and not equivalent
+strictly_under AS (
+    SELECT dk.concept_key, dk.descendant_key
+    FROM descendant_keys dk
+    WHERE dk.concept_key IN (SELECT concept_key FROM sourced)
+      AND NOT EXISTS (SELECT 1 FROM descendant_keys r
+                      WHERE r.concept_key = dk.descendant_key AND r.descendant_key = dk.concept_key)
+),
+direct AS (
+    SELECT s.concept_key, s.descendant_key
+    FROM strictly_under s
+    WHERE NOT EXISTS (SELECT 1 FROM strictly_under a JOIN strictly_under b
+                        ON b.concept_key = a.descendant_key
+                      WHERE a.concept_key = s.concept_key AND b.descendant_key = s.descendant_key)
+),
+child_terms AS (
+    SELECT d.concept_key, list({'id': ci.id, 'label': l.name} ORDER BY ci.id) AS terms
+    FROM direct d
+    JOIN concept_ids ci ON ci.concept_key = d.descendant_key
+    LEFT JOIN kg l ON l.concept_key = d.descendant_key
+    GROUP BY d.concept_key
+),
+parent_terms AS (
+    SELECT d.descendant_key AS concept_key, list({'id': ci.id, 'label': l.name} ORDER BY ci.id) AS terms
+    FROM direct d
+    JOIN concept_ids ci ON ci.concept_key = d.concept_key
+    LEFT JOIN kg l ON l.concept_key = d.concept_key
+    GROUP BY d.descendant_key
+),
+anchor_terms AS (
+    SELECT a.concept_key, list({'id': a.node_id, 'label': nullif(trim(n.name), '')} ORDER BY a.node_id) AS terms
+    FROM anchors a
+    LEFT JOIN search_nodes n ON n.id = a.node_id
+    GROUP BY a.concept_key
 )
 SELECT
     min(k.code) AS "conceptType",
@@ -122,11 +186,18 @@ SELECT
      FROM carriers v WHERE v.concept_key = k.concept_key) AS "variables",
     any_value(l.id) AS "kgNodeId",
     any_value(l.category) AS "kgCategory",
-    any_value(cl.ids) AS "closure",
-    any_value(cl.labels) AS "closureLabel"
+    any_value(an.terms) AS "ancestors",
+    coalesce(any_value(de.terms), []::STRUCT(id VARCHAR, label VARCHAR)[]) AS "descendants",
+    coalesce(any_value(pa.terms), []::STRUCT(id VARCHAR, label VARCHAR)[]) AS "parents",
+    coalesce(any_value(ch.terms), []::STRUCT(id VARCHAR, label VARCHAR)[]) AS "children",
+    coalesce(any_value(anc.terms), []::STRUCT(id VARCHAR, label VARCHAR)[]) AS "anchors"
 FROM classed k
 LEFT JOIN kg l ON l.concept_key = k.concept_key
-LEFT JOIN closures cl ON cl.concept_key = k.concept_key
+LEFT JOIN ancestor_terms an ON an.concept_key = k.concept_key
+LEFT JOIN descendant_terms de ON de.concept_key = k.concept_key
+LEFT JOIN parent_terms pa ON pa.concept_key = k.concept_key
+LEFT JOIN child_terms ch ON ch.concept_key = k.concept_key
+LEFT JOIN anchor_terms anc ON anc.concept_key = k.concept_key
 GROUP BY k.concept_key
 HAVING "studyCount" > 0
 ORDER BY "conceptType"

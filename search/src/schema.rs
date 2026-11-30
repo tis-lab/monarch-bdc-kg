@@ -7,6 +7,9 @@
 //!   name, symbol, synonym   ->  <col> (exact), <col>_t (text), <col>_ac (prefix)
 //!   in_taxon_label, description  ->  <col>_t (text)
 //!   id, category, exact_synonym, xref  ->  <col> (exact)
+//!   ancestors  ->  ancestor (exact): the node and every term above it, for the `ancestor` filter
+//!   parents, children  ->  stored_hierarchy (stored only): returned by `/entity/{id}` alone,
+//!   so search hits stay small however many children a term has
 //!
 //! The query side of that table, with the boosts, is monarch::QUERY_FIELDS.
 
@@ -50,6 +53,49 @@ pub struct Entity {
     #[serde(default = "no_boost", skip_serializing)]
     #[schema(ignore)]
     pub static_boost: f64,
+    /// The node and every superclass of it, from sql/search_entity.sql: what the `ancestor`
+    /// filter matches. Indexed, never returned.
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    pub ancestors: Option<Vec<String>>,
+    /// Direct neighbours in the hierarchy, from sql/search_entity.sql. Stored apart from the
+    /// entity and returned only by `/entity/{id}` (EntityDetail).
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    pub parents: Option<Vec<Relative>>,
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    pub children: Option<Vec<Relative>>,
+}
+
+/// A term one hop away in the hierarchy, and the edge that links them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Relative {
+    #[schema(example = "MONDO:0004995")]
+    pub id: String,
+    pub label: Option<String>,
+    /// biolink:subclass_of or biolink:part_of
+    #[schema(example = "biolink:subclass_of")]
+    pub predicate: String,
+}
+
+/// `/entity/{id}`: the entity, plus its direct parents and every direct child. Search hits
+/// leave these out.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EntityDetail {
+    #[serde(flatten)]
+    pub entity: Entity,
+    /// What this term is directly a subclass or part of
+    pub parents: Vec<Relative>,
+    /// Every term directly a subclass or part of this one
+    pub children: Vec<Relative>,
+}
+
+/// What `stored_hierarchy` holds.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Hierarchy {
+    pub parents: Vec<Relative>,
+    pub children: Vec<Relative>,
 }
 
 fn no_boost() -> f64 {
@@ -85,9 +131,12 @@ pub struct Fields {
     pub in_taxon_label_t: Field,
     pub description_t: Field,
     pub xref: Field,
+    pub ancestor: Field,
     pub static_boost: Field,
     /// The whole entity as JSON, returned as is.
     pub stored_entity: Field,
+    /// Parents and children as JSON (Hierarchy), read only by `/entity/{id}`.
+    pub stored_hierarchy: Field,
 }
 
 pub const STATIC_BOOST: &str = "static_boost";
@@ -95,7 +144,7 @@ pub const STATIC_BOOST: &str = "static_boost";
 /// The index layout this build of bdc-search reads. Bump it whenever fields change: the server
 /// refuses an index built for another layout, with a message, instead of failing on a missing
 /// field.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub fn build() -> Schema {
     let mut builder = Schema::builder();
@@ -121,6 +170,7 @@ pub fn build() -> Schema {
         "synonym",
         "exact_synonym",
         "xref",
+        "ancestor",
     ] {
         builder.add_text_field(name, STRING);
     }
@@ -138,6 +188,7 @@ pub fn build() -> Schema {
     }
     builder.add_f64_field(STATIC_BOOST, FAST);
     builder.add_text_field("stored_entity", STORED);
+    builder.add_text_field("stored_hierarchy", STORED);
     builder.build()
 }
 
@@ -160,8 +211,10 @@ impl Fields {
             in_taxon_label_t: f("in_taxon_label_t")?,
             description_t: f("description_t")?,
             xref: f("xref")?,
+            ancestor: f("ancestor")?,
             static_boost: f(STATIC_BOOST)?,
             stored_entity: f("stored_entity")?,
+            stored_hierarchy: f("stored_hierarchy")?,
         })
     }
 }
@@ -199,6 +252,16 @@ pub fn to_document(f: &Fields, e: &Entity) -> anyhow::Result<TantivyDocument> {
     for v in e.xref.iter().flatten() {
         add(&[f.xref], v);
     }
+    for v in e.ancestors.iter().flatten() {
+        add(&[f.ancestor], v);
+    }
     d.add_text(f.stored_entity, serde_json::to_string(e)?);
+    if e.parents.is_some() || e.children.is_some() {
+        let hierarchy = Hierarchy {
+            parents: e.parents.clone().unwrap_or_default(),
+            children: e.children.clone().unwrap_or_default(),
+        };
+        d.add_text(f.stored_hierarchy, serde_json::to_string(&hierarchy)?);
+    }
     Ok(d)
 }
