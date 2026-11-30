@@ -28,7 +28,7 @@ use crate::analysis::{self, AUTOCOMPLETE_QUERY, TEXT};
 use crate::concepts::Coverage;
 use crate::monarch;
 use crate::readonly::ReadOnlyDirectory;
-use crate::schema::{self, Entity, Fields, SolrFieldType};
+use crate::schema::{self, Entity, EntityDetail, Fields, Hierarchy, SolrFieldType};
 
 /// tantivy queries are built from boxed parts; this names the type.
 type BoxQuery = Box<dyn Query>;
@@ -171,7 +171,7 @@ pub enum Page {
 /// Where a cursor page ended. Clients see it as four hex numbers,
 /// `<index version>.<query>.<score>.<tie break>`:
 ///   - index version: which build of the index ranked the hits (see `EntityIndex::version`)
-///   - query: a fingerprint of `q` and the categories, so a cursor only continues its own search
+///   - query: a fingerprint of `q` and the filters, so a cursor only continues its own search
 ///   - score and tie break: the last hit's place in the ranking (`RankKey`)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cursor {
@@ -258,17 +258,28 @@ impl Cursor {
 }
 
 /// A fingerprint of a search, so a cursor only continues the search it came from.
-fn query_fingerprint(q: &str, categories: &[String]) -> u64 {
-    let mut categories = categories.to_vec();
-    categories.sort();
-    fnv1a(format!("{}\u{1f}{}", q.trim(), categories.join("\u{1f}")).as_bytes())
+fn query_fingerprint(q: &str, categories: &[String], ancestors: &[String]) -> u64 {
+    let sorted = |values: &[String]| {
+        let mut values = values.to_vec();
+        values.sort();
+        values.join("\u{1f}")
+    };
+    let text = format!(
+        "{}\u{1e}{}\u{1e}{}",
+        q.trim(),
+        sorted(categories),
+        sorted(ancestors)
+    );
+    fnv1a(text.as_bytes())
 }
 
-/// What to search for: Monarch's `q` and `category` filter, and the page.
+/// What to search for: Monarch's `q` and `category` filter, our `ancestor` filter, and the page.
 #[derive(Debug, Clone)]
 pub struct SearchRequest<'a> {
     pub q: &'a str,
     pub categories: &'a [String],
+    /// Keep nodes at or under any of these terms (the term, or below it in the KG closure).
+    pub ancestors: &'a [String],
     pub limit: usize,
     pub page: Page,
 }
@@ -324,11 +335,12 @@ impl EntityIndex {
         format!("{:x}", self.version)
     }
 
-    /// Monarch's `/autocomplete`: the top 10 for `q`.
-    pub fn autocomplete(&self, q: &str) -> Result<SearchResults> {
+    /// Monarch's `/autocomplete`: the top 10 for `q`, optionally kept under `ancestors`.
+    pub fn autocomplete(&self, q: &str, ancestors: &[String]) -> Result<SearchResults> {
         self.search(&SearchRequest {
             q,
             categories: &[],
+            ancestors,
             limit: monarch::AUTOCOMPLETE_LIMIT,
             page: Page::Offset(0),
         })
@@ -344,12 +356,20 @@ impl EntityIndex {
         } else {
             self.text_query(q)
         };
-        let query = match self.category_filter(request.categories) {
-            Some(filter) => Box::new(BooleanQuery::new(vec![
-                (Occur::Must, matching),
-                (Occur::Must, filter),
-            ])),
-            None => matching,
+        let filters: Vec<(Occur, BoxQuery)> = [
+            self.any_of(self.fields.category, request.categories),
+            self.any_of(self.fields.ancestor, request.ancestors),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|filter| (Occur::Must, filter))
+        .collect();
+        let query: BoxQuery = if filters.is_empty() {
+            matching
+        } else {
+            let mut clauses = vec![(Occur::Must, matching)];
+            clauses.extend(filters);
+            Box::new(BooleanQuery::new(clauses))
         };
         let multipliers = self.query_multipliers(&searcher, q, blank)?;
         self.rank(&searcher, &query, multipliers, blank, request)
@@ -388,15 +408,16 @@ impl EntityIndex {
         Box::new(BooleanQuery::new(words))
     }
 
-    /// Monarch's `category` filter: any of the categories, without changing scores.
-    fn category_filter(&self, categories: &[String]) -> Option<BoxQuery> {
-        if categories.is_empty() {
+    /// A filter that doesn't change scores: documents with any of `values` in `field`. Monarch's
+    /// `category` filter, and our `ancestor` filter.
+    fn any_of(&self, field: Field, values: &[String]) -> Option<BoxQuery> {
+        if values.is_empty() {
             return None;
         }
-        let any: Vec<(Occur, BoxQuery)> = categories
+        let any: Vec<(Occur, BoxQuery)> = values
             .iter()
-            .map(|c| {
-                let term = Term::from_field_text(self.fields.category, c);
+            .map(|v| {
+                let term = Term::from_field_text(field, v);
                 let query: BoxQuery = Box::new(TermQuery::new(term, IndexRecordOption::Basic));
                 (Occur::Should, query)
             })
@@ -508,7 +529,7 @@ impl EntityIndex {
             (true, Some((rank, _))) => Some(
                 Cursor {
                     index_version: self.version,
-                    query: query_fingerprint(request.q, request.categories),
+                    query: query_fingerprint(request.q, request.categories, request.ancestors),
                     rank: *rank,
                 }
                 .encode(),
@@ -534,18 +555,31 @@ impl EntityIndex {
         })
     }
 
-    /// Monarch's `/entity/{id}`, from the stored document.
-    pub fn entity(&self, id: &str) -> Result<Option<Entity>> {
+    /// Monarch's `/entity/{id}`, from the stored document, with its direct parents and children.
+    pub fn entity(&self, id: &str) -> Result<Option<EntityDetail>> {
         let searcher = self.reader.searcher();
         let query = TermQuery::new(
             Term::from_field_text(self.fields.id, id),
             IndexRecordOption::Basic,
         );
         let found = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
-        found
-            .first()
-            .map(|(_, addr)| self.load(&searcher, *addr))
-            .transpose()
+        let Some((_, addr)) = found.first() else {
+            return Ok(None);
+        };
+        let entity = self.load(&searcher, *addr)?;
+        let stored: TantivyDocument = searcher.doc(*addr)?;
+        let hierarchy: Hierarchy = match stored
+            .get_first(self.fields.stored_hierarchy)
+            .and_then(|v| v.as_str())
+        {
+            Some(json) => serde_json::from_str(json)?,
+            None => Hierarchy::default(),
+        };
+        Ok(Some(EntityDetail {
+            entity,
+            parents: hierarchy.parents,
+            children: hierarchy.children,
+        }))
     }
 
     /// Decode a client's cursor for this index and this search.
@@ -554,8 +588,13 @@ impl EntityIndex {
         text: &str,
         q: &str,
         categories: &[String],
+        ancestors: &[String],
     ) -> Result<Cursor, CursorError> {
-        Cursor::decode(text, self.version, query_fingerprint(q, categories))
+        Cursor::decode(
+            text,
+            self.version,
+            query_fingerprint(q, categories, ancestors),
+        )
     }
 
     fn load(&self, searcher: &Searcher, addr: DocAddress) -> Result<Entity> {
@@ -602,6 +641,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::schema::Relative;
 
     pub fn entity(id: &str, name: &str, category: &str, static_boost: f64) -> Entity {
         Entity {
@@ -635,6 +675,7 @@ pub mod tests {
             .search(&SearchRequest {
                 q,
                 categories,
+                ancestors: &[],
                 limit,
                 page,
             })
@@ -648,7 +689,7 @@ pub mod tests {
             entity("MONDO:1", "asthma", "biolink:Disease", 1.3),
         ]);
         assert_eq!(
-            ids(&index.autocomplete("asthma").unwrap()),
+            ids(&index.autocomplete("asthma", &[]).unwrap()),
             ["MONDO:1", "HP:1"]
         );
     }
@@ -660,7 +701,7 @@ pub mod tests {
             entity("MONDO:2", "asthma", "biolink:Disease", 1.3),
         ]);
         assert_eq!(
-            ids(&index.autocomplete("asthma").unwrap()),
+            ids(&index.autocomplete("asthma", &[]).unwrap()),
             ["MONDO:2", "MONDO:1"]
         );
     }
@@ -673,7 +714,7 @@ pub mod tests {
         exact.id = "MONDO:2".into();
         exact.exact_synonym = Some(vec!["asthma".into()]);
         let index = index_of(vec![named, exact]);
-        let results = index.autocomplete("asthma").unwrap();
+        let results = index.autocomplete("asthma", &[]).unwrap();
         assert_eq!(ids(&results), ["MONDO:2", "MONDO:1"]);
         let ratio = results.items[0].score / results.items[1].score;
         assert!((ratio - 5.0).abs() < 1e-6, "ratio {ratio}");
@@ -685,7 +726,10 @@ pub mod tests {
             entity("MONDO:1", "heart failure", "biolink:Disease", 1.3),
             entity("MONDO:2", "heart attack", "biolink:Disease", 1.3),
         ]);
-        assert_eq!(ids(&index.autocomplete("heart fail").unwrap()), ["MONDO:1"]);
+        assert_eq!(
+            ids(&index.autocomplete("heart fail", &[]).unwrap()),
+            ["MONDO:1"]
+        );
     }
 
     #[test]
@@ -706,13 +750,111 @@ pub mod tests {
         assert_eq!(diseases.items[0].score, all.items[0].score);
     }
 
+    fn under(mut e: Entity, ancestors: &[&str]) -> Entity {
+        e.ancestors = Some(ancestors.iter().map(|a| a.to_string()).collect());
+        e
+    }
+
+    #[test]
+    fn ancestor_filters_to_the_subtree_without_changing_scores() {
+        let index = index_of(vec![
+            under(
+                entity("MONDO:2", "heart failure", "biolink:Disease", 1.3),
+                &["MONDO:2", "MONDO:1"],
+            ),
+            under(
+                entity("MONDO:1", "cardiovascular disorder", "biolink:Disease", 1.3),
+                &["MONDO:1"],
+            ),
+            under(
+                entity("MONDO:3", "heart of the matter", "biolink:Disease", 1.3),
+                &["MONDO:3"],
+            ),
+        ]);
+        let in_tree = |q: &str| {
+            index
+                .search(&SearchRequest {
+                    q,
+                    categories: &[],
+                    ancestors: &["MONDO:1".into()],
+                    limit: 10,
+                    page: Page::Offset(0),
+                })
+                .unwrap()
+        };
+        assert_eq!(ids(&in_tree("heart")), ["MONDO:2"]);
+        assert_eq!(
+            in_tree("heart").items[0].score,
+            search(&index, "heart", &[], 10, Page::Offset(0)).items[0].score
+        );
+        let all = in_tree("*:*");
+        let mut everything_under = ids(&all);
+        everything_under.sort();
+        assert_eq!(
+            everything_under,
+            ["MONDO:1", "MONDO:2"],
+            "the term itself is in its subtree"
+        );
+        let found = index.entity("MONDO:2").unwrap().unwrap();
+        assert!(
+            serde_json::to_value(&found).unwrap().get("ancestors").is_none(),
+            "ancestors are indexed, not returned"
+        );
+    }
+
+    #[test]
+    fn only_the_entity_lookup_returns_parents_and_children() {
+        let heart_valve = Relative {
+            id: "UBERON:2".into(),
+            label: Some("heart valve".into()),
+            predicate: "biolink:part_of".into(),
+        };
+        let mut heart = entity("UBERON:1", "heart", "biolink:AnatomicalEntity", 1.0);
+        heart.children = Some(vec![heart_valve.clone()]);
+        let index = index_of(vec![
+            heart,
+            entity("UBERON:3", "lung", "biolink:AnatomicalEntity", 1.0),
+        ]);
+        let found = index.entity("UBERON:1").unwrap().unwrap();
+        assert_eq!((found.parents, found.children), (vec![], vec![heart_valve]));
+        let hit = &search(&index, "heart", &[], 10, Page::Offset(0)).items[0];
+        let json = serde_json::to_value(hit).unwrap();
+        assert!(json.get("children").is_none(), "search hits stay small");
+        let lung = index.entity("UBERON:3").unwrap().unwrap();
+        assert!(lung.parents.is_empty() && lung.children.is_empty());
+    }
+
+    #[test]
+    fn cursors_are_tied_to_their_ancestor_filter() {
+        let index = index_of(vec![
+            under(entity("MONDO:1", "asthma a", "biolink:Disease", 1.3), &["MONDO:9"]),
+            under(entity("MONDO:2", "asthma b", "biolink:Disease", 1.3), &["MONDO:9"]),
+        ]);
+        let ancestors = ["MONDO:9".to_string()];
+        let first = index
+            .search(&SearchRequest {
+                q: "asthma",
+                categories: &[],
+                ancestors: &ancestors,
+                limit: 1,
+                page: Page::CursorStart,
+            })
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert!(index.cursor(&cursor, "asthma", &[], &ancestors).is_ok());
+        assert_eq!(
+            index.cursor(&cursor, "asthma", &[], &[]),
+            Err(CursorError::OtherQuery)
+        );
+    }
+
     #[test]
     fn unnamed_nodes_answer_with_their_id() {
         let mut unnamed = entity("SNOMEDCT:1", "", "biolink:Procedure", 1.0);
         unnamed.name = None;
         let index = index_of(vec![unnamed]);
         let found = index.entity("SNOMEDCT:1").unwrap().unwrap();
-        assert_eq!(found.name.as_deref(), Some("SNOMEDCT:1"));
+        assert_eq!(found.entity.name.as_deref(), Some("SNOMEDCT:1"));
     }
 
     #[test]
@@ -734,7 +876,7 @@ pub mod tests {
             let results = search(&index, "asthma", &[], 7, page);
             by_cursor.extend(ids(&results).iter().map(|s| s.to_string()));
             match results.next_cursor {
-                Some(next) => page = Page::After(index.cursor(&next, "asthma", &[]).unwrap()),
+                Some(next) => page = Page::After(index.cursor(&next, "asthma", &[], &[]).unwrap()),
                 None => break,
             }
         }
@@ -759,23 +901,23 @@ pub mod tests {
         ]);
         let page = search(&index, "asthma", &[], 1, Page::CursorStart);
         let cursor = page.next_cursor.unwrap();
-        assert!(index.cursor(&cursor, "asthma", &[]).is_ok());
+        assert!(index.cursor(&cursor, "asthma", &[], &[]).is_ok());
         assert_eq!(
-            index.cursor(&cursor, "heart", &[]),
+            index.cursor(&cursor, "heart", &[], &[]),
             Err(CursorError::OtherQuery)
         );
         assert_eq!(
-            index.cursor("1.2.3.4", "asthma", &[]),
+            index.cursor("1.2.3.4", "asthma", &[], &[]),
             Err(CursorError::Expired)
         );
         assert_eq!(
-            index.cursor("nonsense", "asthma", &[]),
+            index.cursor("nonsense", "asthma", &[], &[]),
             Err(CursorError::Malformed)
         );
         let version_and_query = cursor.rsplitn(3, '.').nth(2).unwrap();
         let nan = format!("{version_and_query}.{:x}.0", f64::NAN.to_bits());
         assert_eq!(
-            index.cursor(&nan, "asthma", &[]),
+            index.cursor(&nan, "asthma", &[], &[]),
             Err(CursorError::Malformed)
         );
     }

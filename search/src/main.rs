@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
         }
         Command::Query { index_dir, q } => {
             let app = open(&index_dir)?;
-            let results = app.with_coverage(app.entities.autocomplete(&q)?);
+            let results = app.with_coverage(app.entities.autocomplete(&q, &[])?);
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
         Command::Serve {

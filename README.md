@@ -90,11 +90,32 @@ index. The `/bdc` routes serve them in the middleware's own index format, so its
 `HARMONIZED_INDEX` can point at `/bdc/harmonized-index.json` instead of its bundled file, and
 `/search` and `/autocomplete` hits carry the same `bdc` coverage the middleware computes.
 
-Each concept carries a `closure`: its code, the KG nodes it is or maps to by exactMatch, and
-every superclass of those (`rdfs:subClassOf`), with their labels in `closureLabel`.
-`?closure=MONDO:0004995` on `/bdc/concepts` returns every concept under cardiovascular
-disease. Text search matches closure labels too, after the middleware's own matches:
-`q=cardiovascular` finds hypertension through its superclass "cardiovascular disorder".
+Ancestors are matched; descendants are returned:
+
+The closure is monarch-kg's: `rdfs:subClassOf`, part of (`BFO:0000050`) and has phenotype
+affecting (`UPHENO:0000001`), the three predicates monarch-ingest builds it over.
+
+- **Concepts** carry `ancestors`, the terms they're under as `{id, label}`: the concept code,
+  the KG nodes it is or maps to by exactMatch, and every term above those in the
+  KG closure. They also carry `descendants`, the other harmonized concepts under them.
+  `/bdc/concepts?ancestor=MONDO:0004995` returns every concept under cardiovascular disease.
+  Text search matches ancestor labels too, after the middleware's own matches, so
+  `q=cardiovascular` finds hypertension through its superclass "cardiovascular disorder".
+- **KG entities** are indexed with their own id and every term above them in the KG closure, so
+  `/v3/api/search?q=heart&ancestor=MONDO:0004995` searches within cardiovascular disease (also on
+  `/autocomplete`), and `ancestor=UBERON:0000948` finds heart parts and heart phenotypes. Ancestors are indexed, not returned. Each hit's `bdc` block adds the
+  harmonized concepts under it (`descendantConcepts`, `descendantStudyCount`,
+  `descendantStudies`), so "lung disorder" shows the 4 concepts beneath it.
+
+Closure is for matching; direct links are for drawing a tree:
+
+- **Concepts** also carry `parents` and `children`: the nearest harmonized concepts above and
+  below, with no other concept between (stroke's children are ischemic and hemorrhagic stroke;
+  its 7 descendants go deeper). Concepts sharing an anchor are equivalents, not parent and child.
+  `anchors` lists the KG nodes the concept is or maps to.
+- **KG entities** answer `/v3/api/entity/{id}` with `parents` and every direct child, each
+  `{id, label, predicate}` from the KG's `biolink:subclass_of` and `biolink:part_of` edges
+  (hereditary disease has 1,894). Search and autocomplete hits leave them out.
 
 `/bdc/words` completes single words rather than finding entities: the vocabulary
 (`sql/search_words.sql`) is the words of KG labels plus, with the `varlib` schema, the words of
@@ -102,11 +123,11 @@ variable descriptions and value labels, ranked by BDC use first and KG use secon
 
 | route | parameters |
 |---|---|
-| `GET /v3/api/autocomplete` | `q` (top 10) |
-| `GET /v3/api/search` | `q` (default `*:*`), `category` (repeatable), `limit` (0-500, default 20), and either `offset` (offset + limit ≤ 10,000) or `cursor` (`*`, then each response's `next_cursor`, for any depth) |
-| `GET /v3/api/entity/{id}` | node fields only; no associations or hierarchy yet |
+| `GET /v3/api/autocomplete` | `q` (top 10), `ancestor` (repeatable: only entities at or under these terms) |
+| `GET /v3/api/search` | `q` (default `*:*`), `category` (repeatable), `ancestor` (repeatable: only entities at or under these terms), `limit` (0-500, default 20), and either `offset` (offset + limit ≤ 10,000) or `cursor` (`*`, then each response's `next_cursor`, for any depth) |
+| `GET /v3/api/entity/{id}` | node fields, plus direct `parents` and `children`; no associations |
 | `GET /bdc/harmonized-index.json` | the harmonized concepts in bdc-dp-middleware's index format (schemaVersion 2) |
-| `GET /bdc/concepts` | `q` (text, or a CURIE for an exact lookup), `closure` (a KG term: only concepts under it; `q` then optional), `limit` (default 25) |
+| `GET /bdc/concepts` | `q` (text, or a CURIE for an exact lookup), `ancestor` (repeatable: only concepts under these terms; `q` then optional), `limit` (default 25) |
 | `GET /bdc/concepts/{curie}` | one harmonized concept |
 | `GET /bdc/words` | `prefix` (its last word is completed), `limit` (0-100, default 10), `fuzzy` (also words one typo away) |
 | `GET /docs`, `/openapi.json` | interactive docs and the OpenAPI description |
@@ -125,7 +146,7 @@ with a `manifest.json`) is one `index/` directory, which is everything the serve
 |---|---|
 | tantivy segments, `meta.json`, `bdc-search-index.json` | the KG entity index (`sql/search_entity.sql`) |
 | `concept.parquet` | harmonized concepts (`sql/search_concept.sql`); its key/value metadata holds the HV `revision` and `generated` date |
-| `term_closure.parquet` | one (ancestor, descendant) row per concept closure entry, for the cohort builder's `catalog.term_closure` |
+| `term_closure.parquet` | one (ancestor, descendant) row per entry of each concept's `ancestors`, for the cohort builder's `catalog.term_closure` |
 | `word.parquet` | the `/bdc/words` vocabulary (`sql/search_words.sql`) |
 | `manifest.json` | the KG release, HV revision, bdc-search commit and counts, as `/version` reports them |
 

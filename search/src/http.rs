@@ -25,7 +25,7 @@ use crate::concepts::{HarmonizedConcepts, DEFAULT_MAX_MATCHES};
 use crate::entity_index::{CursorError, EntityIndex, Page, SearchRequest, SearchResults};
 use crate::monarch;
 use crate::openapi::{self, ConceptPage, Invalid, InvalidParam, NotFound};
-use crate::schema::Entity;
+use crate::schema::EntityDetail;
 use crate::words::{self, Completions, Words};
 
 /// What the handlers share. Both indexes are read-only for the life of the process.
@@ -118,17 +118,22 @@ pub async fn shutdown_signal() {
 // ── handlers ───────────────────────────────────────────────────────────────
 
 #[utoipa::path(get, path = "/v3/api/autocomplete", tag = "Monarch",
-    description = "Monarch's autocomplete: the top 10 entities whose name, symbol or synonyms start with the query's words.",
-    params(("q" = String, Query, description = "Search text", example = "pulmonary hyper")),
+    description = "Monarch's autocomplete: the top 10 entities whose name, symbol or synonyms start with the query's words. Each hit's `bdc` block gives what BDC has harmonized for it, including the concepts under it.",
+    params(
+        ("q" = String, Query, description = "Search text", example = "pulmonary hyper"),
+        ("ancestor" = Option<Vec<String>>, Query, description = "KG terms: keep entities at or under any of them (the term, or below it by subclass, part of or phenotype-of); repeat for several", example = json!(["MONDO:0004995"])),
+    ),
     responses((status = 200, body = SearchResults), (status = 422, body = Invalid)))]
 pub(crate) async fn autocomplete(
     State(app): State<App>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
-    let q = Params::parse(raw).required_text("q")?;
+    let params = Params::parse(raw);
+    let q = params.required_text("q")?;
+    let ancestors = params.all_text("ancestor")?;
     let results = blocking({
         let app = app.clone();
-        move || Ok(app.entities.autocomplete(&q)?)
+        move || Ok(app.entities.autocomplete(&q, &ancestors)?)
     })
     .await?;
     Ok(Json(app.with_coverage(results)).into_response())
@@ -139,6 +144,7 @@ pub(crate) async fn autocomplete(
     params(
         ("q" = Option<String>, Query, description = "Search text; leave out to list everything", example = "asthma"),
         ("category" = Option<Vec<String>>, Query, description = "Biolink categories to keep (repeat for several)", example = json!(["biolink:Disease"])),
+        ("ancestor" = Option<Vec<String>>, Query, description = "KG terms: keep entities at or under any of them (the term, or below it by subclass, part of or phenotype-of); repeat for several", example = json!(["MONDO:0004995"])),
         ("limit" = Option<usize>, Query, description = "Hits per page, 0-500", example = 20),
         ("offset" = Option<usize>, Query, description = "Hits to skip; offset + limit at most 10,000"),
         ("cursor" = Option<String>, Query, description = "`*` to start a cursor walk, then the previous page's `next_cursor`"),
@@ -151,14 +157,20 @@ pub(crate) async fn search(
     let params = Params::parse(raw);
     let q = params.one("q").unwrap_or(monarch::MATCH_ALL).to_owned();
     let categories = params.all("category");
+    let ancestors = params.all_text("ancestor")?;
     let limit = params.count("limit", monarch::DEFAULT_LIMIT, Some(monarch::MAX_LIMIT))?;
-    let page = page(&params, &q, &categories, limit, &app.entities)?;
+    let filters = Filters {
+        categories: &categories,
+        ancestors: &ancestors,
+    };
+    let page = page(&params, &q, filters, limit, &app.entities)?;
     let results = blocking({
         let app = app.clone();
         move || {
             Ok(app.entities.search(&SearchRequest {
                 q: &q,
                 categories: &categories,
+                ancestors: &ancestors,
                 limit,
                 page,
             })?)
@@ -168,11 +180,18 @@ pub(crate) async fn search(
     Ok(Json(app.with_coverage(results)).into_response())
 }
 
+/// A search's filters, which a cursor is tied to along with `q`.
+#[derive(Clone, Copy)]
+struct Filters<'a> {
+    categories: &'a [String],
+    ancestors: &'a [String],
+}
+
 /// Offset paging unless a `cursor` is given. Each paging rule and its message, in one place.
 fn page(
     params: &Params,
     q: &str,
-    categories: &[String],
+    filters: Filters,
     limit: usize,
     entities: &EntityIndex,
 ) -> Result<Page, ApiError> {
@@ -194,7 +213,7 @@ fn page(
     if cursor == "*" {
         return Ok(Page::CursorStart);
     }
-    match entities.cursor(cursor, q, categories) {
+    match entities.cursor(cursor, q, filters.categories, filters.ancestors) {
         Ok(after) => Ok(Page::After(after)),
         Err(CursorError::Malformed) => Err(ApiError::invalid(
             "cursor",
@@ -215,9 +234,9 @@ fn page(
 }
 
 #[utoipa::path(get, path = "/v3/api/entity/{id}", tag = "Monarch",
-    description = "One entity by id, as the search index stores it.",
+    description = "One entity by id, as the search index stores it, with its direct parents and every direct child (biolink:subclass_of and biolink:part_of edges). Search hits leave those out; use `ancestor` to filter by the whole closure.",
     params(("id" = String, Path, description = "Entity CURIE", example = "MONDO:0005044")),
-    responses((status = 200, body = Entity), (status = 404, body = NotFound)))]
+    responses((status = 200, body = EntityDetail), (status = 404, body = NotFound)))]
 pub(crate) async fn entity(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -243,10 +262,10 @@ pub(crate) async fn harmonized_index(State(app): State<App>) -> Result<Response,
 
 /// Harmonized concepts matching `q`, by the middleware's rules, most studies first.
 #[utoipa::path(get, path = "/bdc/concepts", tag = "BDC",
-    description = "Harmonized concepts matching the query by the middleware's rules, most studies first. With `closure`, only concepts under that KG term (the term itself or a subclass); `q` is then optional.",
+    description = "Harmonized concepts matching the query by the middleware's rules, most studies first, then concepts that match through their ancestors' labels. With `ancestor`, only concepts under those KG terms (the term, or below it by subclass, part of or phenotype-of); `q` is then optional.",
     params(
-        ("q" = Option<String>, Query, description = "Search text, or a CURIE for an exact lookup; required without `closure`", example = "hypertension"),
-        ("closure" = Option<String>, Query, description = "A KG term: keep concepts under it", example = "MONDO:0004995"),
+        ("q" = Option<String>, Query, description = "Search text, or a CURIE for an exact lookup; required without `ancestor`", example = "hypertension"),
+        ("ancestor" = Option<Vec<String>>, Query, description = "KG terms: keep concepts under any of them; repeat for several", example = json!(["MONDO:0004995"])),
         ("limit" = Option<usize>, Query, description = "Concepts to return, 0-500 (default 25)"),
     ),
     responses((status = 200, body = ConceptPage), (status = 422, body = Invalid), (status = 404, body = NotFound)))]
@@ -255,18 +274,15 @@ pub(crate) async fn search_concepts(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let params = Params::parse(raw);
-    let closure = match params.one("closure") {
-        Some(_) => Some(params.required_text("closure")?),
-        None => None,
-    };
-    let q = match (&closure, params.one("q")) {
-        (Some(_), None) => None,
+    let ancestors = params.all_text("ancestor")?;
+    let q = match params.one("q") {
+        None if !ancestors.is_empty() => None,
         _ => Some(params.required_text("q")?),
     };
     let limit = params.count("limit", DEFAULT_MAX_MATCHES, Some(monarch::MAX_LIMIT))?;
     let concepts = app.concepts.ok_or(ApiError::NotFound("Harmonized index"))?;
     blocking(move || {
-        let matches = concepts.search(q.as_deref(), closure.as_deref(), limit);
+        let matches = concepts.search(q.as_deref(), &ancestors, limit);
         let page = ConceptPage {
             total: matches.total,
             limit,
@@ -361,6 +377,19 @@ impl Params {
                 "String should have at least 1 character",
             )),
             Some(v) => Ok(v.to_owned()),
+        }
+    }
+
+    /// Every value of a repeatable text parameter, none of them empty.
+    fn all_text(&self, key: &'static str) -> Result<Vec<String>, ApiError> {
+        let values = self.all(key);
+        match values.iter().find(|v| v.trim().is_empty()) {
+            Some(v) => Err(ApiError::invalid(
+                key,
+                v,
+                "String should have at least 1 character",
+            )),
+            None => Ok(values),
         }
     }
 
@@ -500,12 +529,17 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        entities.push(entity(
+        let mut hypertension = entity(
             "MONDO:0005044",
             "hypertensive disorder",
             "biolink:Disease",
             1.3,
-        ));
+        );
+        hypertension.ancestors = Some(vec!["MONDO:0005044".into(), "MONDO:0000001".into()]);
+        entities.push(hypertension);
+        let mut disease = entity("MONDO:0000001", "disease", "biolink:Disease", 1.3);
+        disease.ancestors = Some(vec!["MONDO:0000001".into()]);
+        entities.push(disease);
         entities.push(entity(
             "HP:0002099",
             "asthma",
@@ -552,21 +586,52 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn concepts_can_be_kept_to_those_under_a_term() {
-        let (status, body) = get("/bdc/concepts?closure=MONDO:0000001").await;
+        let (status, body) = get("/bdc/concepts?ancestor=MONDO:0000001").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["total"], 2, "no q needed with closure");
-        let (_, body) = get("/bdc/concepts?closure=MONDO:0005044&q=pulmonary").await;
+        assert_eq!(body["total"], 2, "no q needed with ancestor");
+        let (_, body) = get("/bdc/concepts?ancestor=MONDO:0005044&q=pulmonary").await;
         assert_eq!(body["items"][0]["conceptType"], "MONDO:0005149");
         assert_eq!(body["total"], 1);
-        let (status, body) = get("/bdc/concepts?closure=").await;
+        let (_, body) = get("/bdc/concepts?ancestor=MONDO:0005149&ancestor=HP:0000822").await;
+        assert_eq!(body["total"], 2, "any of several");
+        let (status, body) = get("/bdc/concepts?ancestor=").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(body["detail"][0]["loc"], json!(["query", "closure"]));
+        assert_eq!(body["detail"][0]["loc"], json!(["query", "ancestor"]));
         let (status, _) = get("/bdc/concepts").await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "q or closure is required"
+            "q or ancestor is required"
         );
+    }
+
+    #[tokio::test]
+    async fn entities_can_be_kept_under_a_term_and_carry_the_concepts_under_them() {
+        let (_, body) = get("/v3/api/search?ancestor=MONDO:0000001").await;
+        let found: Vec<_> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(body["total"], 2);
+        assert!(found.contains(&"MONDO:0005044") && found.contains(&"MONDO:0000001"));
+        assert!(
+            body["items"][0].get("ancestors").is_none(),
+            "matched, not returned"
+        );
+
+        let (_, body) = get("/v3/api/autocomplete?q=disease").await;
+        let bdc = &body["items"][0]["bdc"];
+        assert_eq!(body["items"][0]["id"], "MONDO:0000001");
+        assert_eq!(bdc["studyCount"], 0);
+        assert_eq!(bdc["descendantConcepts"][0]["id"], "MONDO:0005044");
+        assert_eq!(bdc["descendantStudyCount"], 3);
+
+        let (_, body) = get("/v3/api/autocomplete?q=hypertensive&ancestor=MONDO:9999999").await;
+        assert_eq!(body["total"], 0);
+        let (status, _) = get("/v3/api/search?q=x&ancestor=").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

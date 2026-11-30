@@ -15,11 +15,16 @@ COPY (
         [{'variableName': 'hyperten', 'variableLabel': NULL::VARCHAR, 'studies': ['ARIC', 'JHS']}] AS variables,
         'MONDO:0005044' AS "kgNodeId",
         'biolink:Disease' AS "kgCategory",
-        ['MONDO:0000001', 'MONDO:0005044'] AS closure,
-        ['disease', 'hypertensive disorder'] AS "closureLabel"
+        [{'id': 'MONDO:0000001', 'label': 'disease'},
+         {'id': 'MONDO:0005044', 'label': 'hypertensive disorder'}] AS ancestors,
+        [{'id': 'MONDO:0005149', 'label': 'pulmonary hypertension'}] AS descendants,
+        []::STRUCT(id VARCHAR, label VARCHAR)[] AS parents,
+        [{'id': 'MONDO:0005149', 'label': 'pulmonary hypertension'}] AS children,
+        [{'id': 'MONDO:0005044', 'label': 'hypertensive disorder'}] AS anchors
     UNION ALL
     SELECT 'OMOP:1', NULL, 'OMOP:1', NULL, ['MeasurementObservation'], [], 1, ['FHS'],
-           [{'variableName': 'sbp', 'variableLabel': NULL, 'studies': ['FHS']}], NULL, NULL, ['OMOP:1'], []
+           [{'variableName': 'sbp', 'variableLabel': NULL, 'studies': ['FHS']}], NULL, NULL,
+           [{'id': 'OMOP:1', 'label': NULL}], [], [], [], [{'id': 'LOINC:8480-6', 'label': NULL}]
 ) TO 'concept.parquet' (FORMAT parquet, COMPRESSION snappy,
                         KV_METADATA {revision: '3260ff3', generated: '2026-11-12'});
 
