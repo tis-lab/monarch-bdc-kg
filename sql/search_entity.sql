@@ -5,8 +5,38 @@
 -- Reads `search_nodes`, which the export script defines over `nodes` with the labels of
 -- restricted sources blanked (varlib.yaml restricted_label_sources), so the index never
 -- redistributes them.
+--
+-- ancestors is the node and every term above it in the KG closure (rdfs:subClassOf, part of
+-- BFO:0000050, has phenotype affecting UPHENO:0000001; monarch-ingest builds it over just those): what
+-- `ancestor=` matches. It's indexed, not returned.
+--
+-- parents and children are the node's direct neighbours in the hierarchy, as {id, label,
+-- predicate}: its biolink:subclass_of and biolink:part_of edges, out and in. Every child is
+-- listed, however many. Only /v3/api/entity/{id} returns them. (has phenotype affecting is in
+-- the closure only: the KG has no direct edges for it.)
+WITH hierarchy AS (
+    SELECT DISTINCT h.subject, h.predicate, h.object
+    FROM edges h
+    WHERE h.predicate IN ('biolink:subclass_of', 'biolink:part_of') AND h.subject <> h.object
+),
+parents AS (
+    SELECT h.subject AS id,
+           list({'id': h.object, 'label': nullif(trim(o.name), ''), 'predicate': h.predicate}
+                ORDER BY h.object, h.predicate) AS terms
+    FROM hierarchy h
+    LEFT JOIN search_nodes o ON o.id = h.object
+    GROUP BY h.subject
+),
+children AS (
+    SELECT h.object AS id,
+           list({'id': h.subject, 'label': nullif(trim(s.name), ''), 'predicate': h.predicate}
+                ORDER BY h.subject, h.predicate) AS terms
+    FROM hierarchy h
+    LEFT JOIN search_nodes s ON s.id = h.subject
+    GROUP BY h.object
+)
 SELECT
-    id,
+    n.id,
     category,
     name,
     full_name,
@@ -36,5 +66,15 @@ SELECT
         WHEN category = 'biolink:Gene' AND in_taxon = 'NCBITaxon:9606' THEN 1.1
         ELSE 1.0
     END
-    * CASE WHEN coalesce(lower(deprecated) = 'true', false) THEN 0.1 ELSE 1.0 END AS static_boost
-FROM search_nodes
+    * CASE WHEN coalesce(lower(deprecated) = 'true', false) THEN 0.1 ELSE 1.0 END AS static_boost,
+    list_distinct(list_concat([n.id], coalesce(c.ancestors, []))) AS ancestors,
+    p.terms AS parents,
+    ch.terms AS children
+FROM search_nodes n
+LEFT JOIN parents p ON p.id = n.id
+LEFT JOIN children ch ON ch.id = n.id
+LEFT JOIN (
+    SELECT subject_id, list(DISTINCT object_id) AS ancestors
+    FROM closure
+    GROUP BY subject_id
+) c ON c.subject_id = n.id

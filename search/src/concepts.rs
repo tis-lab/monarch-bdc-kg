@@ -66,22 +66,49 @@ pub struct Concept {
     pub kg_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kg_category: Option<String>,
-    /// The concept code, the KG nodes it is or maps to, and every superclass of those: the
-    /// terms the concept is under. Sorted. Computed in sql/search_concept.sql.
+    /// The terms the concept is under: its code, the KG nodes it is or maps to, and every
+    /// superclass of those. Sorted by id. Queries match against these (`ancestor`, and text
+    /// through their labels). Computed in sql/search_concept.sql.
     #[serde(default)]
-    pub closure: Vec<String>,
-    /// The labels of `closure`'s terms, where the KG has one. Sorted.
+    pub ancestors: Vec<Term>,
+    /// The other harmonized concepts under this one. Sorted by id. Computed in
+    /// sql/search_concept.sql.
     #[serde(default)]
-    pub closure_label: Vec<String>,
+    pub descendants: Vec<Term>,
+    /// The nearest harmonized concepts above this one, with no concept between: one hop of
+    /// `ancestors`, among harmonized concepts only. Equivalent concepts (sharing an anchor)
+    /// are neither parents nor children. Computed in sql/search_concept.sql.
+    #[serde(default)]
+    pub parents: Vec<Term>,
+    /// The nearest harmonized concepts below this one: one hop of `descendants`.
+    #[serde(default)]
+    pub children: Vec<Term>,
+    /// The KG nodes the concept is or maps to by exactMatch.
+    #[serde(default)]
+    pub anchors: Vec<Term>,
 }
 
-/// What BDC has harmonized for one KG term: the middleware's `BdcCoverage`.
+/// A term: its id, and its label where the KG has one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Term {
+    pub id: String,
+    pub label: Option<String>,
+}
+
+/// What BDC has harmonized for one KG term: the middleware's `BdcCoverage` (the term's own
+/// study count, studies and variable names; zero and empty when the term isn't a harmonized
+/// concept itself), plus the harmonized concepts under it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     pub study_count: usize,
     pub studies: Vec<String>,
     pub variable_names: Vec<String>,
+    /// Harmonized concepts under this term, not counting the term itself; most studies first
+    pub descendant_concepts: Vec<Term>,
+    /// How many studies those concepts come from
+    pub descendant_study_count: usize,
+    pub descendant_studies: Vec<String>,
 }
 
 /// The HV commit and date the concepts were built from (concept.parquet's metadata).
@@ -102,10 +129,10 @@ pub struct HarmonizedConcepts {
     concepts: Vec<Concept>,
     /// Each concept's searchable words, parallel to `concepts`.
     words: Vec<HashSet<String>>,
-    /// The words of each concept's closure labels, parallel to `concepts`.
-    closure_words: Vec<HashSet<String>>,
+    /// The words of each concept's ancestor labels, parallel to `concepts`.
+    ancestor_words: Vec<HashSet<String>>,
     by_key: HashMap<String, usize>,
-    /// Each term in some concept's closure (by concept key), to those concepts, in search order.
+    /// Each term some concept is under (by concept key), to those concepts, in search order.
     by_ancestor: HashMap<String, Vec<usize>>,
     /// `/bdc/harmonized-index.json`, built once since the concepts never change while served.
     index_json: Bytes,
@@ -172,9 +199,12 @@ impl HarmonizedConcepts {
                 .cmp(&a.study_count)
                 .then_with(|| a.curie.cmp(&b.curie))
         });
-        let closure_words = concepts
+        let ancestor_words = concepts
             .iter()
-            .map(|c| c.closure_label.iter().flat_map(|l| words(l)).collect())
+            .map(|c| {
+                let labels = c.ancestors.iter().filter_map(|a| a.label.as_deref());
+                labels.flat_map(words).collect()
+            })
             .collect();
         // The middleware searches spec file names and their labels; the KG label is added here.
         let words = concepts
@@ -196,9 +226,9 @@ impl HarmonizedConcepts {
             .collect();
         let mut by_ancestor: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, c) in concepts.iter().enumerate() {
-            for ancestor in &c.closure {
+            for ancestor in &c.ancestors {
                 by_ancestor
-                    .entry(concept_key(ancestor))
+                    .entry(concept_key(&ancestor.id))
                     .or_default()
                     .push(i);
             }
@@ -207,7 +237,7 @@ impl HarmonizedConcepts {
         Ok(HarmonizedConcepts {
             concepts,
             words,
-            closure_words,
+            ancestor_words,
             by_key,
             by_ancestor,
             index_json,
@@ -224,34 +254,61 @@ impl HarmonizedConcepts {
             .map(|&i| &self.concepts[i])
     }
 
+    /// What BDC has for a KG term: as a harmonized concept itself, and through the concepts
+    /// under it. None when it's neither.
     pub fn coverage(&self, curie: &str) -> Option<Coverage> {
-        self.get(curie).map(|c| Coverage {
-            study_count: c.study_count,
-            studies: c.studies.clone(),
-            variable_names: c
-                .variables
+        let key = concept_key(curie.trim());
+        let own = self.by_key.get(&key).map(|&i| &self.concepts[i]);
+        let under: Vec<&Concept> = self
+            .by_ancestor
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.concepts[i])
+            .filter(|c| concept_key(&c.curie) != key)
+            .collect();
+        if own.is_none() && under.is_empty() {
+            return None;
+        }
+        let descendant_studies: BTreeSet<&str> = under
+            .iter()
+            .flat_map(|c| c.studies.iter().map(String::as_str))
+            .collect();
+        Some(Coverage {
+            study_count: own.map_or(0, |c| c.study_count),
+            studies: own.map(|c| c.studies.clone()).unwrap_or_default(),
+            variable_names: own
                 .iter()
-                .map(|v| v.variable_name.clone())
+                .flat_map(|c| c.variables.iter().map(|v| v.variable_name.clone()))
                 .collect(),
+            descendant_concepts: under
+                .iter()
+                .map(|c| Term {
+                    id: c.curie.clone(),
+                    label: c.concept_label.clone(),
+                })
+                .collect(),
+            descendant_study_count: descendant_studies.len(),
+            descendant_studies: descendant_studies.into_iter().map(String::from).collect(),
         })
     }
 
     /// The middleware's concept search: a CURIE is an exact lookup; otherwise every query word
     /// must match some word of the concept (see `word_matches`), most studies first. After
-    /// those come concepts that match only once their closure labels count too: "cardiovascular"
-    /// finds hypertension through its superclass "cardiovascular disorder". With a `term`, only
-    /// concepts under it (the term is in their closure); without a query, all of those.
+    /// those come concepts that match only once their ancestors' labels count too:
+    /// "cardiovascular" finds hypertension through its superclass "cardiovascular disorder".
+    /// With `ancestors`, only concepts under any of them (the term, or below it in the KG closure); without
+    /// a query, all of those.
     pub fn search(
         &self,
         query: Option<&str>,
-        term: Option<&str>,
+        ancestors: &[String],
         limit: usize,
     ) -> ConceptMatches<'_> {
-        let under: Option<HashSet<usize>> = term.map(|t| {
-            let key = concept_key(t.trim());
-            self.by_ancestor
-                .get(&key)
-                .into_iter()
+        let under: Option<HashSet<usize>> = (!ancestors.is_empty()).then(|| {
+            ancestors
+                .iter()
+                .filter_map(|a| self.by_ancestor.get(&concept_key(a.trim())))
                 .flatten()
                 .copied()
                 .collect()
@@ -273,11 +330,11 @@ impl HarmonizedConcepts {
                                 .any(|w| word_matches(q, w))
                         })
                 };
-                let (direct, via_closure): (Vec<usize>, Vec<usize>) = (0..self.concepts.len())
+                let (direct, via_ancestors): (Vec<usize>, Vec<usize>) = (0..self.concepts.len())
                     .filter(in_scope)
-                    .filter(|&i| all_match(&[&self.words[i], &self.closure_words[i]]))
+                    .filter(|&i| all_match(&[&self.words[i], &self.ancestor_words[i]]))
                     .partition(|&i| all_match(&[&self.words[i]]));
-                direct.into_iter().chain(via_closure).collect()
+                direct.into_iter().chain(via_ancestors).collect()
             }
             None => (0..self.concepts.len()).filter(in_scope).collect(),
         };
@@ -348,18 +405,23 @@ pub mod tests {
                 .collect(),
             kg_node_id: None,
             kg_category: None,
-            closure: vec![curie.into()],
-            closure_label: label.map(Into::into).into_iter().collect(),
+            ancestors: vec![Term {
+                id: curie.into(),
+                label: label.map(Into::into),
+            }],
+            descendants: vec![],
+            parents: vec![],
+            children: vec![],
+            anchors: vec![],
         }
     }
 
     fn under(mut c: Concept, ancestors: &[(&str, &str)]) -> Concept {
-        c.closure
-            .extend(ancestors.iter().map(|(id, _)| id.to_string()));
-        c.closure.sort();
-        c.closure_label
-            .extend(ancestors.iter().map(|(_, label)| label.to_string()));
-        c.closure_label.sort();
+        c.ancestors.extend(ancestors.iter().map(|(id, label)| Term {
+            id: id.to_string(),
+            label: Some(label.to_string()),
+        }));
+        c.ancestors.sort_by(|a, b| a.id.cmp(&b.id));
         c
     }
 
@@ -405,7 +467,7 @@ pub mod tests {
     fn orders_by_study_count_then_curie() {
         let concepts = sample();
         assert_eq!(
-            curies(&concepts.search(Some("hypertension"), None, 25)),
+            curies(&concepts.search(Some("hypertension"), &[], 25)),
             ["MONDO:0005044", "HP:0000822", "MONDO:0005149"]
         );
     }
@@ -413,20 +475,20 @@ pub mod tests {
     #[test]
     fn total_counts_all_matches_not_the_page() {
         let concepts = sample();
-        let page = concepts.search(Some("hypertension"), None, 1);
+        let page = concepts.search(Some("hypertension"), &[], 1);
         assert_eq!((page.total, page.items.len()), (3, 1));
     }
 
     #[test]
     fn short_prefixes_do_not_match() {
-        assert_eq!(sample().search(Some("hyp"), None, 25).total, 0);
-        assert_eq!(sample().search(Some("hypert"), None, 25).total, 3);
+        assert_eq!(sample().search(Some("hyp"), &[], 25).total, 0);
+        assert_eq!(sample().search(Some("hypert"), &[], 25).total, 3);
     }
 
     #[test]
     fn labels_are_searchable() {
         assert_eq!(
-            curies(&sample().search(Some("pulmonary"), None, 25)),
+            curies(&sample().search(Some("pulmonary"), &[], 25)),
             ["MONDO:0005149"]
         );
     }
@@ -434,7 +496,7 @@ pub mod tests {
     #[test]
     fn curies_look_up_case_insensitively_by_prefix() {
         let concepts = sample();
-        assert_eq!(concepts.search(Some("mondo:0005044"), None, 25).total, 1);
+        assert_eq!(concepts.search(Some("mondo:0005044"), &[], 25).total, 1);
         assert_eq!(concepts.coverage("MONDO:0005044").unwrap().study_count, 2);
         assert!(concepts.coverage("MONDO:9999999").is_none());
     }
@@ -442,7 +504,7 @@ pub mod tests {
     #[test]
     fn a_term_finds_every_concept_under_it_including_itself() {
         let concepts = sample();
-        let under = |term, query| curies(&concepts.search(query, Some(term), 25));
+        let under = |term: &str, query| curies(&concepts.search(query, &[term.to_string()], 25));
         assert_eq!(
             under("MONDO:0005044", None),
             ["MONDO:0005044", "MONDO:0005149"]
@@ -460,9 +522,9 @@ pub mod tests {
     }
 
     #[test]
-    fn closure_labels_match_after_the_concepts_own_words() {
+    fn ancestor_labels_match_after_the_concepts_own_words() {
         let concepts = sample();
-        let found = |q| curies(&concepts.search(Some(q), None, 25));
+        let found = |q| curies(&concepts.search(Some(q), &[], 25));
         assert_eq!(found("cardiovascular"), ["MONDO:0005044"]);
         assert_eq!(
             found("hypertensive"),
@@ -472,7 +534,7 @@ pub mod tests {
         assert_eq!(
             found("pulmonary hypertensive"),
             ["MONDO:0005149"],
-            "words may come from the label and the closure together"
+            "words may come from the label and the ancestors together"
         );
     }
 
@@ -485,11 +547,55 @@ pub mod tests {
         assert_eq!(c.source_mappings[0].concept_slot, "condition_concept");
         assert_eq!(c.variables[0].studies, ["ARIC", "JHS"]);
         assert_eq!(c.variables[0].variable_label, None);
-        assert_eq!(c.closure_label, ["disease", "hypertensive disorder"]);
+        assert_eq!(
+            c.ancestors[0],
+            Term {
+                id: "MONDO:0000001".into(),
+                label: Some("disease".into())
+            }
+        );
+        assert_eq!(c.descendants[0].id, "MONDO:0005149");
+        assert_eq!((c.parents.len(), c.children[0].id.as_str()), (0, "MONDO:0005149"));
+        assert_eq!(c.anchors[0].id, "MONDO:0005044");
         assert_eq!(concepts.get("OMOP:1").unwrap().concept_label, None);
         let doc: serde_json::Value = serde_json::from_slice(&concepts.index_json()).unwrap();
         assert_eq!(doc["source"]["revision"], "3260ff3");
         assert_eq!(doc["generated"], "2026-11-12");
+    }
+
+    #[test]
+    fn coverage_rolls_up_the_concepts_under_a_term() {
+        let concepts = sample();
+        let disease = concepts.coverage("MONDO:0000001").unwrap();
+        assert_eq!(disease.study_count, 0, "not a harmonized concept itself");
+        let under: Vec<_> = disease
+            .descendant_concepts
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            under,
+            ["MONDO:0005044", "MONDO:0005149"],
+            "most studies first"
+        );
+        assert_eq!(disease.descendant_studies, ["ARIC", "FHS", "JHS"]);
+        assert_eq!(disease.descendant_study_count, 3);
+
+        let hypertension = concepts.coverage("MONDO:0005044").unwrap();
+        assert_eq!(hypertension.study_count, 2, "its own coverage");
+        let under: Vec<_> = hypertension
+            .descendant_concepts
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(under, ["MONDO:0005149"], "not itself");
+
+        assert!(concepts
+            .coverage("MONDO:0005149")
+            .unwrap()
+            .descendant_concepts
+            .is_empty());
+        assert!(concepts.coverage("MONDO:9999999").is_none());
     }
 
     #[test]

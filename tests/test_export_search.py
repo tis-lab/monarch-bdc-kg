@@ -37,7 +37,6 @@ CREATE TABLE varlib.concept_source (concept_id VARCHAR, cohort VARCHAR, source_f
 CREATE TABLE varlib.load_manifest (input VARCHAR, path VARCHAR, repo VARCHAR, commit VARCHAR, sha256 VARCHAR,
     row_count BIGINT, loaded_at TIMESTAMP DEFAULT current_timestamp);
 CREATE TABLE varlib.concept_anchor (concept_id VARCHAR, node_id VARCHAR);
-CREATE TABLE closure (subject_id VARCHAR, predicate_id VARCHAR, object_id VARCHAR);
 """
 
 
@@ -76,7 +75,13 @@ def export(con, tmp_path, sql_file):
 def con():
     con = duckdb.connect()
     con.execute(NODES)
+    con.execute("CREATE TABLE closure (subject_id VARCHAR, predicate_id VARCHAR, object_id VARCHAR)")
+    con.execute("CREATE TABLE edges (subject VARCHAR, predicate VARCHAR, object VARCHAR)")
     return con
+
+
+def ids(terms):
+    return [t["id"] for t in terms]
 
 
 def test_restricted_labels_are_blank_in_both_exports(con, tmp_path):
@@ -137,7 +142,7 @@ def test_studies_without_a_spec_file_still_count(con, tmp_path):
     assert [v["variableName"] for v in row["variables"]] == ["a"]
 
 
-def test_closure_holds_the_code_its_anchors_and_their_superclasses(con, tmp_path):
+def test_ancestors_hold_the_code_its_anchors_and_their_superclasses(con, tmp_path):
     con.execute(VARLIB)
     concept(con, "bdcvl:a", "OMOP:1", "MeasurementObservation", ("ARIC", "ARIC-ingest/a.yaml"))
     concept(con, "bdcvl:b", "MONDO:2", "Condition", ("JHS", "JHS-ingest/b.yaml"))
@@ -147,11 +152,11 @@ def test_closure_holds_the_code_its_anchors_and_their_superclasses(con, tmp_path
         ('MONDO:2', 'rdfs:subClassOf', 'MONDO:2'), ('MONDO:2', 'rdfs:subClassOf', 'MONDO:1'),
         ('MONDO:2', 'BFO:0000050', 'UBERON:1')""")
     concepts = export(con, tmp_path, "search_concept")
-    assert concepts["OMOP:1"]["closure"] == ["LOINC:9", "OMOP:1"], "an anchor without hierarchy still counts"
-    assert concepts["MONDO:2"]["closure"] == ["MONDO:1", "MONDO:2"], "subclass only, not part-of"
+    assert ids(concepts["OMOP:1"]["ancestors"]) == ["LOINC:9", "OMOP:1"], "an anchor without hierarchy still counts"
+    assert ids(concepts["MONDO:2"]["ancestors"]) == ["MONDO:1", "MONDO:2", "UBERON:1"], "every closure predicate"
 
 
-def test_closure_labels_come_from_the_kg_and_respect_restricted_sources(con, tmp_path):
+def test_ancestor_labels_come_from_the_kg_and_respect_restricted_sources(con, tmp_path):
     node(con, "MONDO:1", "biolink:Disease", "cardiovascular disorder")
     node(con, "MONDO:2", "biolink:Disease", "hypertensive disorder")
     node(con, "SNOMEDCT:3", "biolink:Disease", "licensed label", provided_by=RESTRICTED)
@@ -162,8 +167,82 @@ def test_closure_labels_come_from_the_kg_and_respect_restricted_sources(con, tmp
         ('MONDO:2', 'rdfs:subClassOf', 'MONDO:2'), ('MONDO:2', 'rdfs:subClassOf', 'MONDO:1'),
         ('MONDO:2', 'rdfs:subClassOf', 'SNOMEDCT:3')""")
     row = export(con, tmp_path, "search_concept")["MONDO:2"]
-    assert row["closure"] == ["MONDO:1", "MONDO:2", "SNOMEDCT:3"]
-    assert row["closureLabel"] == ["cardiovascular disorder", "hypertensive disorder"]
+    assert row["ancestors"] == [
+        {"id": "MONDO:1", "label": "cardiovascular disorder"},
+        {"id": "MONDO:2", "label": "hypertensive disorder"},
+        {"id": "SNOMEDCT:3", "label": None},
+    ], "each id with its own label; restricted labels blank"
+
+
+def test_descendants_are_the_other_concepts_under_a_concept(con, tmp_path):
+    node(con, "MONDO:1", "biolink:Disease", "cardiovascular disorder")
+    node(con, "MONDO:2", "biolink:Disease", "hypertensive disorder")
+    node(con, "LOINC:9", "biolink:ClinicalMeasurement", "a lab test")
+    con.execute(VARLIB)
+    concept(con, "bdcvl:cvd", "MONDO:1", "Condition", ("ARIC", "ARIC-ingest/cvd.yaml"))
+    concept(con, "bdcvl:htn", "mondo:2", "Condition", ("JHS", "JHS-ingest/htn.yaml"))
+    concept(con, "bdcvl:lab", "OMOP:7", "MeasurementObservation", ("FHS", "FHS-ingest/lab.yaml"))
+    concept(con, "bdcvl:orphan", "MONDO:3", "Condition")
+    con.execute("""INSERT INTO varlib.concept_anchor VALUES
+        ('bdcvl:cvd', 'MONDO:1'), ('bdcvl:htn', 'MONDO:2'), ('bdcvl:lab', 'LOINC:9'), ('bdcvl:orphan', 'MONDO:3')""")
+    con.execute("""INSERT INTO closure VALUES
+        ('MONDO:1', 'rdfs:subClassOf', 'MONDO:1'),
+        ('MONDO:2', 'rdfs:subClassOf', 'MONDO:2'), ('MONDO:2', 'rdfs:subClassOf', 'MONDO:1'),
+        ('MONDO:3', 'rdfs:subClassOf', 'MONDO:1')""")
+    concepts = export(con, tmp_path, "search_concept")
+    assert concepts["MONDO:1"]["descendants"] == [{"id": "mondo:2", "label": "hypertensive disorder"}], \
+        "matched case-insensitively by prefix; a concept no study assigns isn't listed"
+    assert concepts["mondo:2"]["descendants"] == []
+    assert concepts["OMOP:7"]["descendants"] == []
+
+
+def test_parents_and_children_are_the_nearest_concepts_with_no_concept_between(con, tmp_path):
+    for id, name in [("MONDO:1", "cardiovascular disorder"), ("MONDO:2", "hypertensive disorder"),
+                     ("MONDO:3", "essential hypertension"), ("SNOMEDCT:3", "essential hypertension")]:
+        node(con, id, "biolink:Disease", name)
+    con.execute(VARLIB)
+    concept(con, "bdcvl:cvd", "MONDO:1", "Condition", ("ARIC", "a.yaml"))
+    concept(con, "bdcvl:htn", "MONDO:2", "Condition", ("JHS", "b.yaml"))
+    concept(con, "bdcvl:ess", "MONDO:3", "Condition", ("FHS", "c.yaml"))
+    concept(con, "bdcvl:ess2", "SNOMEDCT:3", "Condition", ("MESA", "d.yaml"))
+    con.execute("""INSERT INTO varlib.concept_anchor VALUES ('bdcvl:cvd', 'MONDO:1'), ('bdcvl:htn', 'MONDO:2'),
+        ('bdcvl:ess', 'MONDO:3'), ('bdcvl:ess2', 'MONDO:3')""")
+    con.execute("""INSERT INTO closure VALUES ('MONDO:2', 'rdfs:subClassOf', 'MONDO:1'),
+        ('MONDO:3', 'rdfs:subClassOf', 'MONDO:2'), ('MONDO:3', 'rdfs:subClassOf', 'MONDO:1')""")
+    concepts = export(con, tmp_path, "search_concept")
+    assert ids(concepts["MONDO:1"]["descendants"]) == ["MONDO:2", "MONDO:3", "SNOMEDCT:3"]
+    assert ids(concepts["MONDO:1"]["children"]) == ["MONDO:2"], "not the grandchildren"
+    assert ids(concepts["MONDO:2"]["children"]) == ["MONDO:3", "SNOMEDCT:3"]
+    assert ids(concepts["MONDO:3"]["parents"]) == ["MONDO:2"], "an equivalent concept is not a parent"
+    assert concepts["MONDO:1"]["parents"] == []
+    assert concepts["SNOMEDCT:3"]["anchors"] == [{"id": "MONDO:3", "label": "essential hypertension"}]
+
+
+def test_entities_carry_their_direct_parents_and_every_child(con, tmp_path):
+    node(con, "UBERON:1", "biolink:AnatomicalEntity", "heart")
+    node(con, "UBERON:2", "biolink:AnatomicalEntity", "heart valve")
+    node(con, "UBERON:3", "biolink:AnatomicalEntity", "mitral valve")
+    con.execute("""INSERT INTO edges VALUES ('UBERON:2', 'biolink:part_of', 'UBERON:1'),
+        ('UBERON:3', 'biolink:subclass_of', 'UBERON:2'), ('UBERON:3', 'biolink:subclass_of', 'UBERON:2'),
+        ('UBERON:3', 'biolink:located_in', 'UBERON:1')""")
+    entities = export(con, tmp_path, "search_entity")
+    assert entities["UBERON:2"]["parents"] == [
+        {"id": "UBERON:1", "label": "heart", "predicate": "biolink:part_of"}]
+    assert entities["UBERON:2"]["children"] == [
+        {"id": "UBERON:3", "label": "mitral valve", "predicate": "biolink:subclass_of"}], "once, however often the edge repeats"
+    assert entities["UBERON:3"]["children"] is None
+    assert ids(entities["UBERON:1"]["children"]) == ["UBERON:2"], "only subclass and part-of edges"
+
+
+def test_entities_carry_themselves_and_their_superclasses_as_ancestors(con, tmp_path):
+    node(con, "MONDO:2", "biolink:Disease", "hypertensive disorder")
+    node(con, "HGNC:1", "biolink:Gene", "a gene", in_taxon="NCBITaxon:9606")
+    con.execute("""INSERT INTO closure VALUES
+        ('MONDO:2', 'rdfs:subClassOf', 'MONDO:2'), ('MONDO:2', 'rdfs:subClassOf', 'MONDO:1'),
+        ('MONDO:2', 'BFO:0000050', 'UBERON:1'), ('MONDO:2', 'UPHENO:0000001', 'UBERON:1')""")
+    entities = export(con, tmp_path, "search_entity")
+    assert sorted(entities["MONDO:2"]["ancestors"]) == ["MONDO:1", "MONDO:2", "UBERON:1"], "every closure predicate"
+    assert entities["HGNC:1"]["ancestors"] == ["HGNC:1"], "a node outside any hierarchy is its own ancestor"
 
 
 def test_concepts_carry_their_hv_commit_and_a_term_closure_table(con, tmp_path):
