@@ -117,6 +117,23 @@ Closure is for matching; direct links are for drawing a tree:
   `{id, label, predicate}` from the KG's `biolink:subclass_of` and `biolink:part_of` edges
   (hereditary disease has 1,894). Search and autocomplete hits leave them out.
 
+Search hits and `/v3/api/entity/{id}` carry `bdchm_classes`, the BDC-HM classes a cohort
+criterion on the term searches (`criterionType`, BDC-Portal#204), and `bdchm_class_basis`, the
+rule that gave them (`search/src/term_class.rs`). The first rule with an answer decides:
+
+1. **`concept`:** the term is a harmonized concept, used under these classes in the HV specs.
+2. **`descendants`:** the classes of the harmonized concepts under it. Heart is Condition through
+   angina and LVH; blood lipid amount is MeasurementObservation through HDL and LDL.
+3. **`category`:** its Biolink category, where that names one class: Disease and
+   PhenotypicFeature are Condition, Drug is DrugExposure, Procedure is Procedure, and
+   ClinicalMeasurement is MeasurementObservation. Such a term has no concept under it, so a
+   query on it finds only records coded below it that aren't concepts.
+
+Other terms have no class: ChemicalEntity covers drugs and measured analytes alike, and anatomy
+says nothing about the record. Two or more classes mean the client must ask which is meant; no
+term in the 2026-12-10 KG has that today. bdc-dp-middleware's `scripts/build_term_closure.py`
+applies the same rules for `catalog.term`.
+
 `/bdc/words` completes single words rather than finding entities: the vocabulary
 (`sql/search_words.sql`) is the words of KG labels plus, with the `varlib` schema, the words of
 variable descriptions and value labels, ranked by BDC use first and KG use second.
@@ -125,7 +142,7 @@ variable descriptions and value labels, ranked by BDC use first and KG use secon
 |---|---|
 | `GET /v3/api/autocomplete` | `q` (top 10), `ancestor` (repeatable: only entities at or under these terms) |
 | `GET /v3/api/search` | `q` (default `*:*`), `category` (repeatable), `ancestor` (repeatable: only entities at or under these terms), `limit` (0-500, default 20), and either `offset` (offset + limit ≤ 10,000) or `cursor` (`*`, then each response's `next_cursor`, for any depth) |
-| `GET /v3/api/entity/{id}` | node fields, plus direct `parents` and `children`; no associations |
+| `GET /v3/api/entity/{id}` | node fields, plus direct `parents` and `children` and `bdchm_classes`; no associations |
 | `GET /bdc/harmonized-index.json` | the harmonized concepts in bdc-dp-middleware's index format (schemaVersion 2) |
 | `GET /bdc/concepts` | `q` (text, or a CURIE for an exact lookup), `ancestor` (repeatable: only concepts under these terms; `q` then optional), `limit` (default 25) |
 | `GET /bdc/concepts/{curie}` | one harmonized concept |

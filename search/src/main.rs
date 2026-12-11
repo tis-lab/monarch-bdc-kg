@@ -28,6 +28,7 @@ mod openapi;
 mod parquet_table;
 mod readonly;
 mod schema;
+mod term_class;
 mod words;
 
 use std::fs::File;

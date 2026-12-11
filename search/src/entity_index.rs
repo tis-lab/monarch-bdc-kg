@@ -29,6 +29,7 @@ use crate::concepts::Coverage;
 use crate::monarch;
 use crate::readonly::ReadOnlyDirectory;
 use crate::schema::{self, Entity, EntityDetail, Fields, Hierarchy, SolrFieldType};
+use crate::term_class::ClassBasis;
 
 /// tantivy queries are built from boxed parts; this names the type.
 type BoxQuery = Box<dyn Query>;
@@ -141,6 +142,14 @@ pub struct SearchResult {
     /// What BDC has harmonized for this exact term, when anything; Monarch has no such field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bdc: Option<Coverage>,
+    /// The BDC-HM classes a cohort criterion on this term searches (see `bdchm_class_basis`);
+    /// absent when no rule gives one. More than one means the client must ask which is meant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bdchm_classes: Vec<String>,
+    /// Which rule gave `bdchm_classes`: the term is a harmonized `concept`, the classes of the
+    /// concepts under it (`descendants`), or its Biolink `category`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bdchm_class_basis: Option<ClassBasis>,
 }
 
 /// Monarch's SearchResults envelope, plus `next_cursor` for cursor paging (Monarch clients
@@ -543,6 +552,8 @@ impl EntityIndex {
                     entity: self.load(searcher, addr)?,
                     score: rank.score,
                     bdc: None,
+                    bdchm_classes: vec![],
+                    bdchm_class_basis: None,
                 })
             })
             .collect::<Result<_>>()?;
@@ -579,6 +590,8 @@ impl EntityIndex {
             entity,
             parents: hierarchy.parents,
             children: hierarchy.children,
+            bdchm_classes: vec![],
+            bdchm_class_basis: None,
         }))
     }
 
@@ -797,7 +810,10 @@ pub mod tests {
         );
         let found = index.entity("MONDO:2").unwrap().unwrap();
         assert!(
-            serde_json::to_value(&found).unwrap().get("ancestors").is_none(),
+            serde_json::to_value(&found)
+                .unwrap()
+                .get("ancestors")
+                .is_none(),
             "ancestors are indexed, not returned"
         );
     }
@@ -827,8 +843,14 @@ pub mod tests {
     #[test]
     fn cursors_are_tied_to_their_ancestor_filter() {
         let index = index_of(vec![
-            under(entity("MONDO:1", "asthma a", "biolink:Disease", 1.3), &["MONDO:9"]),
-            under(entity("MONDO:2", "asthma b", "biolink:Disease", 1.3), &["MONDO:9"]),
+            under(
+                entity("MONDO:1", "asthma a", "biolink:Disease", 1.3),
+                &["MONDO:9"],
+            ),
+            under(
+                entity("MONDO:2", "asthma b", "biolink:Disease", 1.3),
+                &["MONDO:9"],
+            ),
         ]);
         let ancestors = ["MONDO:9".to_string()];
         let first = index
