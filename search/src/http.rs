@@ -25,7 +25,8 @@ use crate::concepts::{HarmonizedConcepts, DEFAULT_MAX_MATCHES};
 use crate::entity_index::{CursorError, EntityIndex, Page, SearchRequest, SearchResults};
 use crate::monarch;
 use crate::openapi::{self, ConceptPage, Invalid, InvalidParam, NotFound};
-use crate::schema::EntityDetail;
+use crate::schema::{Entity, EntityDetail};
+use crate::term_class::{self, TermClasses};
 use crate::words::{self, Completions, Words};
 
 /// What the handlers share. Both indexes are read-only for the life of the process.
@@ -52,14 +53,26 @@ impl App {
         })
     }
 
-    /// Add BDC coverage to each hit that is a harmonized concept.
+    /// Add BDC coverage to each hit that has any, and each hit's BDC-HM classes.
     pub fn with_coverage(&self, mut results: SearchResults) -> SearchResults {
-        if let Some(concepts) = &self.concepts {
-            for item in &mut results.items {
+        for item in &mut results.items {
+            if let Some(concepts) = &self.concepts {
                 item.bdc = concepts.coverage(&item.entity.id);
+            }
+            if let Some(t) = self.term_classes(&item.entity) {
+                item.bdchm_classes = t.classes;
+                item.bdchm_class_basis = Some(t.basis);
             }
         }
         results
+    }
+
+    fn term_classes(&self, entity: &Entity) -> Option<TermClasses> {
+        term_class::term_classes(
+            self.concepts.as_deref(),
+            &entity.id,
+            entity.category.as_deref(),
+        )
     }
 }
 
@@ -234,14 +247,24 @@ fn page(
 }
 
 #[utoipa::path(get, path = "/v3/api/entity/{id}", tag = "Monarch",
-    description = "One entity by id, as the search index stores it, with its direct parents and every direct child (biolink:subclass_of and biolink:part_of edges). Search hits leave those out; use `ancestor` to filter by the whole closure.",
+    description = "One entity by id, as the search index stores it, with its direct parents and every direct child (biolink:subclass_of and biolink:part_of edges). Search hits leave those out; use `ancestor` to filter by the whole closure. Like search hits, it carries `bdchm_classes`: the BDC-HM classes a cohort criterion on the term searches, with `bdchm_class_basis` saying which rule gave them (concept, descendants or category).",
     params(("id" = String, Path, description = "Entity CURIE", example = "MONDO:0005044")),
     responses((status = 200, body = EntityDetail), (status = 404, body = NotFound)))]
 pub(crate) async fn entity(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let found = blocking(move || Ok(app.entities.entity(&id)?)).await?;
+    let found = blocking(move || {
+        let mut found = app.entities.entity(&id)?;
+        if let Some(detail) = &mut found {
+            if let Some(t) = app.term_classes(&detail.entity) {
+                detail.bdchm_classes = t.classes;
+                detail.bdchm_class_basis = Some(t.basis);
+            }
+        }
+        Ok(found)
+    })
+    .await?;
     match found {
         Some(entity) => Ok(Json(entity).into_response()),
         None => Err(ApiError::NotFound("Entity")),
@@ -627,6 +650,8 @@ pub(crate) mod tests {
         assert_eq!(bdc["studyCount"], 0);
         assert_eq!(bdc["descendantConcepts"][0]["id"], "MONDO:0005044");
         assert_eq!(bdc["descendantStudyCount"], 3);
+        assert_eq!(body["items"][0]["bdchm_classes"], json!(["Condition"]));
+        assert_eq!(body["items"][0]["bdchm_class_basis"], "descendants");
 
         let (_, body) = get("/v3/api/autocomplete?q=hypertensive&ancestor=MONDO:9999999").await;
         assert_eq!(body["total"], 0);
@@ -720,6 +745,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unknown_ids_are_404() {
+        let (_, body) = get("/v3/api/entity/MONDO:0005044").await;
+        assert_eq!(body["bdchm_classes"], json!(["Condition"]));
+        assert_eq!(body["bdchm_class_basis"], "concept");
         let (status, body) = get("/v3/api/entity/MONDO:404").await;
         assert_eq!(
             (status, body["detail"].as_str().unwrap()),

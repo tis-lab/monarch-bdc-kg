@@ -21,6 +21,7 @@ use tantivy::{doc, TantivyDocument};
 use utoipa::ToSchema;
 
 use crate::analysis::{AUTOCOMPLETE, TEXT};
+use crate::term_class::ClassBasis;
 
 /// One KG node, as sql/search_entity.sql exports it and as `/autocomplete` returns it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -89,6 +90,11 @@ pub struct EntityDetail {
     pub parents: Vec<Relative>,
     /// Every term directly a subclass or part of this one
     pub children: Vec<Relative>,
+    /// As on search hits: the BDC-HM classes a cohort criterion on this term searches
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bdchm_classes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bdchm_class_basis: Option<ClassBasis>,
 }
 
 /// What `stored_hierarchy` holds.

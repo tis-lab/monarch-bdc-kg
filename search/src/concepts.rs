@@ -113,7 +113,7 @@ pub struct Coverage {
 
 /// The HV commit and date the concepts were built from (concept.parquet's metadata).
 #[derive(Debug, Default)]
-struct Meta {
+pub(crate) struct Meta {
     revision: Option<String>,
     generated: Option<String>,
 }
@@ -193,7 +193,7 @@ impl HarmonizedConcepts {
         Ok(Some(HarmonizedConcepts::new(table.rows, meta)?))
     }
 
-    fn new(mut concepts: Vec<Concept>, meta: Meta) -> Result<HarmonizedConcepts> {
+    pub(crate) fn new(mut concepts: Vec<Concept>, meta: Meta) -> Result<HarmonizedConcepts> {
         concepts.sort_by(|a, b| {
             b.study_count
                 .cmp(&a.study_count)
@@ -254,19 +254,22 @@ impl HarmonizedConcepts {
             .map(|&i| &self.concepts[i])
     }
 
-    /// What BDC has for a KG term: as a harmonized concept itself, and through the concepts
-    /// under it. None when it's neither.
-    pub fn coverage(&self, curie: &str) -> Option<Coverage> {
+    /// The harmonized concepts under a KG term in the closure, not counting the term itself.
+    pub fn under<'a>(&'a self, curie: &str) -> impl Iterator<Item = &'a Concept> + 'a {
         let key = concept_key(curie.trim());
-        let own = self.by_key.get(&key).map(|&i| &self.concepts[i]);
-        let under: Vec<&Concept> = self
-            .by_ancestor
+        self.by_ancestor
             .get(&key)
             .into_iter()
             .flatten()
             .map(|&i| &self.concepts[i])
-            .filter(|c| concept_key(&c.curie) != key)
-            .collect();
+            .filter(move |c| concept_key(&c.curie) != key)
+    }
+
+    /// What BDC has for a KG term: as a harmonized concept itself, and through the concepts
+    /// under it. None when it's neither.
+    pub fn coverage(&self, curie: &str) -> Option<Coverage> {
+        let own = self.get(curie);
+        let under: Vec<&Concept> = self.under(curie).collect();
         if own.is_none() && under.is_empty() {
             return None;
         }
@@ -416,7 +419,7 @@ pub mod tests {
         }
     }
 
-    fn under(mut c: Concept, ancestors: &[(&str, &str)]) -> Concept {
+    pub fn under(mut c: Concept, ancestors: &[(&str, &str)]) -> Concept {
         c.ancestors.extend(ancestors.iter().map(|(id, label)| Term {
             id: id.to_string(),
             label: Some(label.to_string()),
@@ -555,7 +558,10 @@ pub mod tests {
             }
         );
         assert_eq!(c.descendants[0].id, "MONDO:0005149");
-        assert_eq!((c.parents.len(), c.children[0].id.as_str()), (0, "MONDO:0005149"));
+        assert_eq!(
+            (c.parents.len(), c.children[0].id.as_str()),
+            (0, "MONDO:0005149")
+        );
         assert_eq!(c.anchors[0].id, "MONDO:0005044");
         assert_eq!(concepts.get("OMOP:1").unwrap().concept_label, None);
         let doc: serde_json::Value = serde_json::from_slice(&concepts.index_json()).unwrap();
