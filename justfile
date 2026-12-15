@@ -80,6 +80,18 @@ upload release=`date +%Y-%m-%d`:
     gcloud storage rsync -r output {{bucket}}/kg/latest
     @echo "released {{bucket}}/kg/{{release}} (+ latest)"
 
+# Build BONOBO's LOINC→HP/MONDO edges from a pinned bonobo commit (needs a gh login
+# that can read the private repo) and publish them as the `bonobo` overlay:
+# {{bucket}}/bonobo/{release}/ and bonobo/latest/
+bonobo-release ref release=`date +%Y-%m-%d`:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=data/bonobo-release/{{release}}
+    rm -rf "$out"
+    uv run scripts/bonobo_kgx.py --ref {{ref}} --output-dir "$out"
+    gcloud storage cp "$out"/* {{bucket}}/bonobo/{{release}}/
+    gcloud storage rsync --delete-unmatched-destination-objects "$out" {{bucket}}/bonobo/latest/
+
 # Publish only the search artifact (output/search/) into an existing release, e.g. after
 # rebuilding it with `just search-release release=...`; kg/latest/ too if it is the newest
 upload-search release:

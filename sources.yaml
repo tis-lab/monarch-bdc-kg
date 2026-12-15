@@ -39,3 +39,19 @@ sources:
       - snomed_hasfocus_nodes.tsv
     edge_files:
       - snomed_hasfocus_edges.tsv
+
+  - name: bonobo
+    release: latest
+    description: >
+      LOINC→HP and LOINC→MONDO associations from BONOBO's band targets
+      (monarch-initiative/bonobo, private; records CC-BY-4.0, AI-curated and
+      reviewed through pull requests). One edge per LOINC code, target and
+      predicate: INDICATES a HIGH band is positively_correlated_with, a LOW
+      band negatively_correlated_with, other bands correlated_with;
+      INCREASES_RISK_OF is associated_with_increased_likelihood_of; ruling a
+      target out gives no edge. Built by scripts/bonobo_kgx.py from a pinned
+      bonobo commit and published with `just bonobo-release <ref>`.
+    node_files:
+      - bonobo_loinc_nodes.jsonl
+    edge_files:
+      - bonobo_loinc_edges.jsonl

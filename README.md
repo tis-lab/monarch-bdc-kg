@@ -38,6 +38,7 @@ Declared in [`sources.yaml`](sources.yaml). Current:
 |---|---|---|
 | semmeddb | ~28k | Procedure→Disease/Phenotype (diagnoses/treats), LLM-verified SemMedDB, built by [semmeddb-procedure-ingest](https://github.com/monarch-initiative/semmeddb-procedure-ingest); ncit tier is open, snomedct tier is RESTRICTED (labels) — keep the built KG private unless sources are rebuilt with OUTPUT_TIER=open |
 | snomed-hasfocus | ~900 | high-precision Procedure→Disease/Phenotype from SNOMED CT Has-focus (SNOMEDCT: codes only, labels blank per license) |
+| bonobo | ~1.1k | LOINC→HP/MONDO from [BONOBO](https://github.com/monarch-initiative/bonobo)'s band targets (HIGH band → positively_correlated_with, LOW → negatively_correlated_with, other → correlated_with, INCREASES_RISK_OF → associated_with_increased_likelihood_of); AI-curated, PR-reviewed, CC-BY-4.0. Built from a pinned commit by `just bonobo-release <ref>` |
 
 ## Usage
 
